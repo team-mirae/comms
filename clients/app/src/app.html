@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>comms</title>
+<style>
+  :root { --bg:#fafaf9; --fg:#1c1917; --mute:#78716c; --line:#e7e5e4; --acc:#0f766e; --warn-bg:#fef3c7; --warn-fg:#78350f; --me:#ccfbf1; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#0c0a09; --fg:#e7e5e4; --mute:#a8a29e; --line:#292524; --acc:#2dd4bf; --warn-bg:#451a03; --warn-fg:#fde68a; --me:#134e4a; } }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.45 ui-sans-serif, system-ui, sans-serif; background:var(--bg); color:var(--fg); height:100vh; display:flex; flex-direction:column; }
+  header { display:flex; align-items:baseline; gap:12px; padding:10px 16px; border-bottom:1px solid var(--line); }
+  header b { font-size:18px; } header .slogan { color:var(--mute); } header .me { margin-left:auto; color:var(--mute); font-size:12px; }
+  .warn { background:var(--warn-bg); color:var(--warn-fg); padding:8px 16px; font-size:12px; white-space:pre-wrap; border-bottom:1px solid var(--line); }
+  main { flex:1; display:flex; min-height:0; }
+  aside { width:260px; border-right:1px solid var(--line); overflow:auto; }
+  aside .peer { padding:10px 14px; border-bottom:1px solid var(--line); cursor:pointer; }
+  aside .peer.sel { background:var(--line); } aside .peer small { display:block; color:var(--mute); overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+  section { flex:1; display:flex; flex-direction:column; min-width:0; }
+  #thread { flex:1; overflow:auto; padding:16px; display:flex; flex-direction:column; gap:8px; }
+  .msg { max-width:70%; padding:8px 12px; border-radius:10px; border:1px solid var(--line); white-space:pre-wrap; word-wrap:break-word; }
+  .msg.sent { align-self:flex-end; background:var(--me); }
+  .msg .meta { font-size:11px; color:var(--mute); margin-bottom:2px; }
+  .tag { font-size:10px; padding:1px 5px; border-radius:4px; border:1px solid var(--line); margin-right:4px; }
+  form.compose { display:flex; gap:8px; padding:10px; border-top:1px solid var(--line); align-items:center; }
+  input, textarea, button { font:inherit; color:inherit; background:transparent; border:1px solid var(--line); border-radius:6px; padding:6px 8px; }
+  textarea { flex:1; resize:none; height:38px; }
+  button { cursor:pointer; background:var(--acc); color:var(--bg); border:none; }
+  button.ghost { background:transparent; color:var(--mute); border:1px solid var(--line); }
+  .login { margin:40px auto; width:360px; display:flex; flex-direction:column; gap:8px; }
+  .login label { font-size:12px; color:var(--mute); }
+  .err { color:#dc2626; font-size:12px; min-height:1em; }
+  .status { font-size:11px; color:var(--mute); padding:4px 16px; }
+  a { color:var(--acc); }
+</style>
+</head>
+<body>
+<header><b>comms</b><span class="slogan">end-to-end communications for the agentic era.</span><span class="me" id="me"></span></header>
+<div class="warn" id="warn"></div>
+<div id="root" style="flex:1;display:flex;flex-direction:column;min-height:0"></div>
+
+<template id="t-login">
+  <form class="login">
+    <label>address</label><input name="address" placeholder="you@your-node.example" required autocomplete="username">
+    <label>password (may be empty)</label><input name="password" type="password" autocomplete="current-password">
+    <label>node url (optional, default https://&lt;domain&gt;)</label><input name="node" placeholder="https://your-node.example">
+    <label><input type="checkbox" name="register" style="width:auto"> create account (if the node allows registration)</label>
+    <label><input type="checkbox" name="reset_identity" style="width:auto"> replace this account's identity key</label>
+    <button>log in</button>
+    <div class="err"></div>
+  </form>
+</template>
+
+<template id="t-main">
+  <main>
+    <aside><div style="padding:10px"><input id="newpeer" placeholder="new chat: someone@domain" style="width:100%"></div><div id="peers"></div></aside>
+    <section>
+      <div class="status" id="status"></div>
+      <div id="thread"></div>
+      <form class="compose">
+        <input type="file" id="files" multiple style="width:180px">
+        <textarea id="text" placeholder="message"></textarea>
+        <button>send</button>
+        <button type="button" class="ghost" id="fp">fingerprint</button>
+        <button type="button" class="ghost" id="logout">log out</button>
+      </form>
+      <div class="err" id="err" style="padding:0 10px 6px"></div>
+    </section>
+  </main>
+</template>
+
+<script>
+const $ = (s, el = document) => el.querySelector(s);
+const api = async (method, path, body) => {
+  const r = await fetch('/api/' + path, { method, headers: { 'x-comms': '1', 'content-type': 'application/json' }, body: body && JSON.stringify(body) });
+  const j = await r.json();
+  if (!r.ok) throw new Error(j.error || r.status);
+  return j;
+};
+const esc = (s) => s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+const peerOf = (e) => (e.type === 'sent' ? e.msg.to : e.msg.from);
+
+let me = null, history = [], peer = null;
+
+async function boot() {
+  const s = await api('GET', 'state');
+  $('#warn').textContent = s.warning;
+  me = s.logged_in ? s : null;
+  $('#me').textContent = me ? `${me.address} · ${me.fingerprint}` : '';
+  me ? showMain() : showLogin();
+}
+
+function showLogin() {
+  const root = $('#root'); root.replaceChildren($('#t-login').content.cloneNode(true));
+  const f = $('form', root);
+  f.onsubmit = async (ev) => {
+    ev.preventDefault();
+    const d = Object.fromEntries(new FormData(f));
+    try { await api('POST', 'login', { ...d, register: !!d.register, reset_identity: !!d.reset_identity }); boot(); }
+    catch (e) { $('.err', f).textContent = e.message; }
+  };
+}
+
+async function showMain() {
+  $('#root').replaceChildren($('#t-main').content.cloneNode(true));
+  history = await api('GET', 'history');
+  peer = history.length ? peerOf(history[history.length - 1]) : null;
+  render();
+  $('#newpeer').onkeydown = (e) => { if (e.key === 'Enter' && e.target.value.includes('@')) { peer = e.target.value.trim().toLowerCase(); e.target.value = ''; render(); } };
+  $('#logout').onclick = async () => { await api('POST', 'logout'); boot(); };
+  $('#fp').onclick = async () => {
+    if (!peer) return;
+    try { const f = await api('GET', 'fingerprint?address=' + encodeURIComponent(peer)); $('#err').textContent = `${f.address} (${f.kind}) fingerprint: ${f.fingerprint}. compare it with them out of band.`; }
+    catch (e) { $('#err').textContent = e.message; }
+  };
+  $('#text').onkeydown = (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); $('form.compose').requestSubmit(); } };
+  $('form.compose').onsubmit = async (ev) => {
+    ev.preventDefault();
+    if (!peer) return ($('#err').textContent = 'pick or start a chat first');
+    const attachments = await Promise.all([...$('#files').files].map(async (f) => ({
+      name: f.name, type: f.type,
+      data: await new Promise((ok) => { const r = new FileReader(); r.onload = () => ok(r.result.split(',')[1] || ''); r.readAsDataURL(f); }),
+    })));
+    const content = $('#text').value;
+    if (!content && !attachments.length) return;
+    try { await api('POST', 'send', { to: peer, content, attachments }); $('#text').value = ''; $('#files').value = ''; $('#err').textContent = ''; }
+    catch (e) { $('#err').textContent = e.message; }
+  };
+}
+
+function render() {
+  const peers = [...new Map(history.map((e) => [peerOf(e), e])).entries()].reverse();
+  if (peer && !peers.some(([p]) => p === peer)) peers.unshift([peer, null]);
+  $('#peers').innerHTML = peers.map(([p, e]) =>
+    `<div class="peer ${p === peer ? 'sel' : ''}" data-p="${esc(p)}">${esc(p)}<small>${e ? esc(e.msg.content || '📎') : 'new'}</small></div>`).join('');
+  for (const el of document.querySelectorAll('.peer')) el.onclick = () => { peer = el.dataset.p; render(); };
+  const t = $('#thread');
+  t.innerHTML = history.filter((e) => peerOf(e) === peer).map((e) => {
+    const time = new Date(e.msg.ts).toLocaleString();
+    const tag = e.type === 'sent' ? '' : `<span class="tag">${e.type}</span>`;
+    const atts = e.msg.attachments.map((a, i) => `<div>📎 <a href="#" data-id="${e.msg.id}" data-i="${i}">${esc(a.name)}</a> (${a.size} bytes)</div>`).join('');
+    return `<div class="msg ${e.type === 'sent' ? 'sent' : ''}"><div class="meta">${tag}${time}</div>${esc(e.msg.content)}${atts}</div>`;
+  }).join('');
+  for (const a of t.querySelectorAll('a[data-id]')) a.onclick = (ev) => { ev.preventDefault(); download(a.dataset.id, a.dataset.i); };
+  t.scrollTop = t.scrollHeight;
+}
+
+async function download(id, i) {
+  const r = await fetch(`/api/attachment?id=${id}&i=${i}`, { headers: { 'x-comms': '1' } });
+  if (!r.ok) return ($('#err').textContent = (await r.json()).error);
+  const name = decodeURIComponent((r.headers.get('content-disposition').match(/filename="(.*)"/) || [])[1] || 'attachment');
+  const a = Object.assign(document.createElement('a'), { href: URL.createObjectURL(await r.blob()), download: name });
+  a.click();
+}
+
+const es = new EventSource('/api/events'); // same-origin GET; carries no secrets
+es.addEventListener('message', (ev) => {
+  const e = JSON.parse(ev.data);
+  if (history.some((h) => h.msg.id === e.msg.id)) return;
+  history.push(e);
+  if (!peer) peer = peerOf(e);
+  if ($('#thread')) render();
+  if (e.type !== 'sent' && document.hidden && Notification.permission === 'granted') new Notification(`comms: ${e.msg.from}`);
+});
+es.addEventListener('status', (ev) => { const s = JSON.parse(ev.data); if ($('#status')) $('#status').textContent = s.connected ? 'connected to node' : `disconnected: ${s.error}`; });
+es.addEventListener('delivery_failed', (ev) => { const d = JSON.parse(ev.data); if ($('#err')) $('#err').textContent = `delivery to ${d.to} failed: ${d.reason}`; });
+if (window.Notification && Notification.permission === 'default') Notification.requestPermission();
+boot();
+</script>
+</body>
+</html>

@@ -5,13 +5,14 @@ name: comms-demo
 x-node: &node
   build: { context: ../.., dockerfile: crates/comms-node/Dockerfile }
   image: comms-node:dev
+  environment: { COMMS_CONFIG: /etc/comms/node.json }
   healthcheck:
     test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/80"]
     interval: 1s
     retries: 30
 
 x-client: &client
-  build: { context: ../../clients/cli }
+  build: { context: ../../clients/app }
   image: comms-cli:dev
   profiles: [client]
 

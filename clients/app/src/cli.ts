@@ -4,13 +4,15 @@
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { parseArgs } from 'node:util';
-import { Client, fingerprint } from './client.ts';
+import { createInterface } from 'node:readline/promises';
+import { Client, WARNING, fingerprint } from './client.ts';
 import type { Message, MessageType } from './proto.ts';
 
 const USAGE = `comms: end-to-end communications for the agentic era.
 
 usage:
-  comms init <address> --node <url> --token <enroll-token> [--name <display name>]
+  comms login <address> [--node <url>] [--password <pw>] [--register] [--reset-identity] [--name <display name>]
+  comms logout
   comms send <to> <text...> [--attach <file>]... [--reply-to <id>]
   comms inbox [--save <dir>]        fetch, decrypt and print new messages
   comms watch [--save <dir>]        wait for notifications and print messages as they arrive
@@ -18,7 +20,8 @@ usage:
   comms whoami                      show address and identity fingerprint
   comms fingerprint <address>       show someone else's identity fingerprint
 
-env: COMMS_HOME (state directory)`;
+--node defaults to https://<domain of address>. the password may be empty.
+env: COMMS_HOME (state directory, default ~/.comms), COMMS_PASSWORD`;
 
 function print({ msg, type }: { msg: Message; type: MessageType }) {
   const t = new Date(msg.ts).toISOString().replace('T', ' ').slice(0, 19);
@@ -50,7 +53,9 @@ async function main() {
     allowPositionals: true,
     options: {
       node: { type: 'string' },
-      token: { type: 'string' },
+      password: { type: 'string' },
+      register: { type: 'boolean' },
+      'reset-identity': { type: 'boolean' },
       name: { type: 'string' },
       attach: { type: 'string', multiple: true },
       'reply-to': { type: 'string' },
@@ -59,16 +64,35 @@ async function main() {
     },
   });
   const [cmd, ...args] = pos;
-  if (!cmd || o.help) return console.log(USAGE);
+  if (!cmd || o.help) return console.log(USAGE + '\n\n' + WARNING);
 
-  if (cmd === 'init') {
-    if (!args[0] || !o.node || !o.token) throw new Error('usage: comms init <address> --node <url> --token <token>');
-    const c = await Client.init(Client.home(), args[0], o.node, o.token, o.name);
-    console.log(`enrolled ${c.state.address}\nfingerprint: ${fingerprint(c.state.profile.body.identity_key)}`);
+  if (cmd === 'login') {
+    if (!args[0]) throw new Error('usage: comms login <address> [--node <url>] [--password <pw>]');
+    console.error(WARNING + '\n');
+    let password = o.password ?? process.env.COMMS_PASSWORD;
+    if (password === undefined) {
+      const rl = createInterface({ input: process.stdin, output: process.stderr });
+      password = await rl.question('password (may be empty): ');
+      rl.close();
+    }
+    const c = await Client.login(Client.home(), {
+      address: args[0],
+      password,
+      node: o.node,
+      register: o.register,
+      resetIdentity: o['reset-identity'],
+      displayName: o.name,
+    });
+    console.log(`logged in as ${c.state.address}\nfingerprint: ${fingerprint(c.state.profile.body.identity_key)}`);
     return;
   }
 
   const c = Client.load();
+  if (cmd === 'logout') {
+    await c.logout();
+    console.log('logged out (keys kept)');
+    return;
+  }
   await c.maintain();
   switch (cmd) {
     case 'send': {

@@ -3,6 +3,18 @@
   "listen": "0.0.0.0:80",
   "data_dir": "/data",
   "scheme": "http",
-  "humans": [{ "local": "alice", "enroll_token": "demo-alice-token" }],
-  "agents": [{ "local": "assistant", "operator": "alice@alice.test", "behavior": "relay" }]
+  "registration": "closed",
+  "users": [
+    {
+      "local": "alice",
+      "password": "alice-pw"
+    }
+  ],
+  "agents": [
+    {
+      "local": "assistant",
+      "operator": "alice@alice.test",
+      "behavior": "relay"
+    }
+  ]
 }

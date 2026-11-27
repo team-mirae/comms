@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
-use axum::http::{HeaderMap, Method, StatusCode, Uri};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
@@ -27,7 +27,9 @@ pub fn router(node: Arc<Node>) -> Router {
         .route("/comms/v0/principals/{local}", get(principal))
         .route("/comms/v0/inbox", post(inbox))
         .route("/comms/v0/blobs/{token}", get(get_blob))
-        .route("/comms/v0/client/enroll", post(enroll))
+        .route("/comms/v0/client/register", post(register))
+        .route("/comms/v0/client/login", post(login))
+        .route("/comms/v0/client/logout", post(logout))
         .route("/comms/v0/client/mailbox", get(mailbox))
         .route("/comms/v0/client/mailbox/{id}", delete(ack))
         .route("/comms/v0/client/events", get(events))
@@ -161,8 +163,8 @@ async fn get_blob(State(n): St, Path(token): Path<String>) -> R<Vec<u8>> {
     std::fs::read(n.path(format!("blobs/{token}"))).map_err(|_| ApiError::not_found("not_found", "no such blob"))
 }
 
-async fn put_blob(State(n): St, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> R<Json<Value>> {
-    auth(&n, &method, &uri, &headers, &body)?;
+async fn put_blob(State(n): St, headers: HeaderMap, body: Bytes) -> R<Json<Value>> {
+    auth(&n, &headers)?;
     let token = b64::enc(&crypto::random::<24>());
     std::fs::write(n.path(format!("blobs/{token}")), &body).map_err(ApiError::internal)?;
     Ok(Json(json!({ "url": format!("{}/comms/v0/blobs/{token}", n.base_url(&n.cfg.domain)) })))
@@ -170,80 +172,84 @@ async fn put_blob(State(n): St, method: Method, uri: Uri, headers: HeaderMap, bo
 
 // ---------- client API (§8.2) ----------
 
-/// Verifies the request signature and returns the authenticated human's local part.
-fn auth(n: &Node, method: &Method, uri: &Uri, headers: &HeaderMap, body: &[u8]) -> R<String> {
-    let hdr = |k: &str| {
-        headers.get(k).and_then(|v| v.to_str().ok()).ok_or_else(|| ApiError::unauthorized("unauthenticated", format!("missing {k}")))
-    };
-    let principal = hdr("comms-principal")?;
-    let device_id = b64::dec(hdr("comms-device")?).map_err(|e| ApiError::unauthorized("unauthenticated", e))?;
-    let date: i64 = hdr("comms-date")?.parse().map_err(|_| ApiError::unauthorized("unauthenticated", "bad Comms-Date"))?;
-    let sig = b64::dec(hdr("comms-signature")?).map_err(|e| ApiError::unauthorized("unauthenticated", e))?;
-
-    let local = n.is_local(principal).ok_or_else(|| ApiError::unauthorized("unauthenticated", "unknown principal"))?;
-    if n.local_kind(local) != Some(Kind::Human) {
-        return Err(ApiError::unauthorized("unauthenticated", "client API is for humans"));
-    }
-    let now = now_ms();
-    if (now - date).abs() > 60_000 {
-        return Err(ApiError::unauthorized("clock_skew", "Comms-Date more than 60 s from node clock"));
-    }
-    let signed = n.local_profile(local).ok_or_else(|| ApiError::unauthorized("not_enrolled", "no profile yet"))?;
-    let profile: ProfileBody = signed.parse().map_err(ApiError::internal)?;
-    let dev = profile.device(&device_id).ok_or_else(|| ApiError::unauthorized("unknown_device", "device not in profile"))?;
-    let input = request_digest(method.as_str(), uri.path_and_query().map(|p| p.as_str()).unwrap_or("/"), date, body);
-    crypto::verify(&dev.signing_key, types::ctx::REQUEST, &input, &sig)
-        .map_err(|_| ApiError::unauthorized("bad_signature", "request signature invalid"))?;
-
-    let mut seen = n.seen_request_sigs.lock().unwrap();
-    seen.retain(|_, t| now - *t < 120_000);
-    if seen.insert(crypto::sha256(&sig), now).is_some() {
-        return Err(ApiError::unauthorized("replay", "request signature already used"));
-    }
-    Ok(local.to_string())
-}
-
-/// SHA-256(method ‖ " " ‖ path-and-query ‖ "\n" ‖ date ‖ "\n" ‖ body)
-pub fn request_digest(method: &str, path: &str, date: i64, body: &[u8]) -> Vec<u8> {
-    let mut v = format!("{method} {path}\n{date}\n").into_bytes();
-    v.extend_from_slice(body);
-    crypto::sha256(&v).to_vec()
+/// Bearer-session auth; returns the authenticated human's local part.
+fn auth(n: &Node, headers: &HeaderMap) -> R<String> {
+    let token = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .ok_or_else(|| ApiError::unauthorized("unauthenticated", "missing bearer token"))?;
+    let local = n.accounts.session(token).ok_or_else(|| ApiError::unauthorized("unauthenticated", "invalid or expired session"))?;
+    Ok(local)
 }
 
 #[derive(Deserialize)]
-struct EnrollReq {
-    token: String,
-    profile: Signed,
+struct Credentials {
+    username: String,
+    #[serde(default)]
+    password: String,
 }
 
-/// First-device enrollment (§8.3): one-time token from node config + identity-signed profile.
-async fn enroll(State(n): St, Json(req): Json<EnrollReq>) -> R<StatusCode> {
-    let h = n
-        .cfg
-        .humans
-        .iter()
-        .find(|h| h.enroll_token == req.token)
-        .ok_or_else(|| ApiError::unauthorized("bad_token", "unknown enrollment token"))?;
-    if n.local_profile(&h.local).is_some() {
-        return Err(ApiError::new(StatusCode::CONFLICT, "already_enrolled", "token already used"));
-    }
-    let address = n.address(&h.local);
-    let body = types::verify_profile(&req.profile, &address).map_err(|e| ApiError::bad_request("bad_profile", e))?;
-    if body.kind != Kind::Human || body.devices.is_empty() {
-        return Err(ApiError::bad_request("bad_profile", "must be a human profile with a device"));
-    }
-    n.store_local_profile(&h.local, &req.profile).map_err(ApiError::internal)?;
-    tracing::info!(%address, "human enrolled");
-    Ok(StatusCode::CREATED)
+fn session_reply(n: &Node, local: &str) -> R<Json<Value>> {
+    let token = n.accounts.new_session(local).map_err(ApiError::internal)?;
+    Ok(Json(json!({ "token": token, "address": n.address(local), "profile": n.local_profile(local) })))
 }
 
-async fn put_profile(State(n): St, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> R<StatusCode> {
-    let local = auth(&n, &method, &uri, &headers, &body)?;
+async fn register(State(n): St, Json(c): Json<Credentials>) -> R<Json<Value>> {
+    if n.cfg.registration != "open" {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "registration_closed", "registration is closed on this node"));
+    }
+    let local = c.username.to_lowercase();
+    comms_proto::addr::validate(&n.address(&local)).map_err(|e| ApiError::bad_request("bad_username", e))?;
+    if n.agents.contains_key(&local) || !n.accounts.create(&local, &c.password).map_err(ApiError::internal)? {
+        return Err(ApiError::new(StatusCode::CONFLICT, "taken", "username taken"));
+    }
+    tracing::info!(user = %local, "registered");
+    session_reply(&n, &local)
+}
+
+async fn login(State(n): St, Json(c): Json<Credentials>) -> R<Json<Value>> {
+    let local = c.username.to_lowercase();
+    let local = local.split('@').next().unwrap_or_default().to_string();
+    if !n.accounts.check_password(&local, &c.password) {
+        return Err(ApiError::unauthorized("bad_credentials", "wrong username or password"));
+    }
+    session_reply(&n, &local)
+}
+
+async fn logout(State(n): St, headers: HeaderMap) -> R<StatusCode> {
+    auth(&n, &headers)?;
+    let token = headers["authorization"].to_str().unwrap_or_default().trim_start_matches("Bearer ");
+    n.accounts.revoke(token);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct ProfileQuery {
+    #[serde(default)]
+    reset_identity: bool,
+}
+
+/// Publish the human's profile (signed on the client by the identity key). The first upload
+/// sets the identity; replacing it later needs `reset_identity=true`, and peers who pinned the
+/// old key will reject the new one until their humans re-verify (SPEC §3.5).
+async fn put_profile(State(n): St, headers: HeaderMap, Query(q): Query<ProfileQuery>, body: Bytes) -> R<StatusCode> {
+    let local = auth(&n, &headers)?;
     let signed: Signed = serde_json::from_slice(&body).map_err(|e| ApiError::bad_request("bad_profile", e))?;
     let new = types::verify_profile(&signed, &n.address(&local)).map_err(|e| ApiError::bad_request("bad_profile", e))?;
-    let old: ProfileBody = n.local_profile(&local).unwrap().parse().map_err(ApiError::internal)?;
-    if new.identity_key != old.identity_key || new.updated <= old.updated || new.kind != Kind::Human {
-        return Err(ApiError::bad_request("bad_profile", "identity change, stale update or wrong kind"));
+    if new.kind != Kind::Human || new.devices.is_empty() {
+        return Err(ApiError::bad_request("bad_profile", "must be a human profile with at least one device"));
+    }
+    if let Some(old) = n.local_profile(&local) {
+        let old: ProfileBody = old.parse().map_err(ApiError::internal)?;
+        if new.identity_key != old.identity_key {
+            if !q.reset_identity {
+                return Err(ApiError::new(StatusCode::CONFLICT, "identity_exists", "account already has an identity key; its private key lives on your other device"));
+            }
+            tracing::warn!(user = %local, "identity key replaced at the user's request");
+        } else if new.updated <= old.updated {
+            return Err(ApiError::bad_request("stale_profile", "profile is not newer than the current one"));
+        }
     }
     n.store_local_profile(&local, &signed).map_err(ApiError::internal)?;
     Ok(StatusCode::NO_CONTENT)
@@ -252,11 +258,13 @@ async fn put_profile(State(n): St, method: Method, uri: Uri, headers: HeaderMap,
 #[derive(Deserialize)]
 struct MailboxQuery {
     after: Option<String>,
+    /// The asking device's id; envelopes it already acknowledged are skipped.
+    device: String,
 }
 
-async fn mailbox(State(n): St, method: Method, uri: Uri, headers: HeaderMap, Query(q): Query<MailboxQuery>) -> R<Json<Value>> {
-    let local = auth(&n, &method, &uri, &headers, &[])?;
-    let device = headers.get("comms-device").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+async fn mailbox(State(n): St, headers: HeaderMap, Query(q): Query<MailboxQuery>) -> R<Json<Value>> {
+    let local = auth(&n, &headers)?;
+    let device = q.device;
     let dir = n.path(format!("mailbox/{local}"));
     let mut ids: Vec<String> = std::fs::read_dir(&dir)
         .map(|rd| rd.filter_map(|e| e.ok()?.file_name().to_str()?.strip_suffix(".json").map(String::from)).collect())
@@ -274,10 +282,15 @@ async fn mailbox(State(n): St, method: Method, uri: Uri, headers: HeaderMap, Que
 }
 
 /// Ack by this device; delete once every current device has acked.
-async fn ack(State(n): St, method: Method, uri: Uri, headers: HeaderMap, Path(id): Path<String>) -> R<StatusCode> {
-    let local = auth(&n, &method, &uri, &headers, &[])?;
+#[derive(Deserialize)]
+struct AckQuery {
+    device: String,
+}
+
+async fn ack(State(n): St, headers: HeaderMap, Path(id): Path<String>, Query(q): Query<AckQuery>) -> R<StatusCode> {
+    let local = auth(&n, &headers)?;
     comms_proto::uuid7::parse(&id).map_err(|e| ApiError::bad_request("bad_id", e))?;
-    let device = headers["comms-device"].to_str().unwrap_or_default().to_string();
+    let device = q.device;
     let path = n.path(format!("mailbox/{local}/{id}.json"));
     let mut entry: Value = read_json(&path).ok_or_else(|| ApiError::not_found("not_found", "no such message"))?;
     let acked = entry["acked"].as_array_mut().unwrap();
@@ -294,13 +307,8 @@ async fn ack(State(n): St, method: Method, uri: Uri, headers: HeaderMap, Path(id
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn events(
-    State(n): St,
-    method: Method,
-    uri: Uri,
-    headers: HeaderMap,
-) -> R<Sse<impl Stream<Item = Result<Event, Infallible>>>> {
-    let local = auth(&n, &method, &uri, &headers, &[])?;
+async fn events(State(n): St, headers: HeaderMap) -> R<Sse<impl Stream<Item = Result<Event, Infallible>>>> {
+    let local = auth(&n, &headers)?;
     let stream = BroadcastStream::new(n.subscribe(&local)).filter_map(|ev| async move {
         let ev = ev.ok()?;
         let name = match &ev {
@@ -312,8 +320,8 @@ async fn events(
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
-async fn outbox(State(n): St, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> R<StatusCode> {
-    let local = auth(&n, &method, &uri, &headers, &body)?;
+async fn outbox(State(n): St, headers: HeaderMap, body: Bytes) -> R<StatusCode> {
+    let local = auth(&n, &headers)?;
     let env: Envelope = serde_json::from_slice(&body).map_err(|e| ApiError::bad_request("bad_envelope", e))?;
     let h = env.header().map_err(|e| ApiError::bad_request("bad_envelope", e))?;
     if h.from != n.address(&local) {
@@ -325,7 +333,7 @@ async fn outbox(State(n): St, method: Method, uri: Uri, headers: HeaderMap, body
     Ok(StatusCode::ACCEPTED)
 }
 
-async fn resolve(State(n): St, method: Method, uri: Uri, headers: HeaderMap, Path(address): Path<String>) -> R<Json<Signed>> {
-    auth(&n, &method, &uri, &headers, &[])?;
+async fn resolve(State(n): St, headers: HeaderMap, Path(address): Path<String>) -> R<Json<Signed>> {
+    auth(&n, &headers)?;
     Ok(Json(n.resolve_signed(&address, false).await?.1))
 }

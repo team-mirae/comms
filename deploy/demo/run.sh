@@ -10,8 +10,8 @@ dc --profile client down -v --remove-orphans >/dev/null 2>&1 || true
 dc --profile client build -q
 dc up -d --wait alice-node bob-node
 
-cli alice init alice@alice.test --node http://alice.test --token demo-alice-token --name Alice
-cli bob init bob@bob.test --node http://bob.test --token demo-bob-token --name Bob
+cli alice login alice@alice.test --node http://alice.test --password alice-pw --name Alice 2>/dev/null
+cli bob login bob@bob.test --node http://bob.test --password '' --name Bob 2>/dev/null  # empty passwords are allowed
 
 echo "--- h2h with attachment: alice -> bob"
 cli --entrypoint sh alice -c 'echo "quarterly numbers, very secret" > /tmp/report.txt && node /app/src/cli.ts send bob@bob.test "hi bob, report attached" --attach /tmp/report.txt'

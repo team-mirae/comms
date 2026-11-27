@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, Notify};
 
+use crate::accounts::Accounts;
 use crate::agent::AgentKeys;
 use crate::api::ApiError;
 
@@ -23,17 +24,21 @@ pub struct Config {
     /// "https" per spec; "http" only for local development (SPEC §3.3 requires TLS).
     #[serde(default = "default_scheme")]
     pub scheme: String,
+    /// "open": anyone can register a human account; "closed": only `users` exist.
+    #[serde(default = "default_registration")]
+    pub registration: String,
+    /// Human accounts created on first start if missing. Passwords may be empty.
     #[serde(default)]
-    pub humans: Vec<HumanConfig>,
+    pub users: Vec<UserConfig>,
     #[serde(default)]
     pub agents: Vec<AgentConfig>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct HumanConfig {
+pub struct UserConfig {
     pub local: String,
-    /// One-time token the human's first client presents to enroll (§8.3).
-    pub enroll_token: String,
+    #[serde(default)]
+    pub password: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -52,6 +57,9 @@ fn default_data() -> PathBuf {
 }
 fn default_scheme() -> String {
     "https".into()
+}
+fn default_registration() -> String {
+    "closed".into()
 }
 fn default_behavior() -> String {
     "relay".into()
@@ -74,16 +82,54 @@ struct Pin {
 
 pub struct Node {
     pub cfg: Config,
+    pub accounts: Accounts,
     pub http: reqwest::Client,
     pub agents: HashMap<String, AgentKeys>,
     pub outbox_wake: Notify,
     profile_cache: Mutex<HashMap<String, (Instant, ProfileBody, Signed)>>,
     pins: Mutex<HashMap<String, Pin>>,
     events: Mutex<HashMap<String, broadcast::Sender<ClientEvent>>>,
-    pub seen_request_sigs: Mutex<HashMap<[u8; 32], i64>>,
 }
 
 const PROFILE_CACHE_TTL: Duration = Duration::from_secs(3600);
+
+impl Config {
+    /// Build a config from environment variables (used by the self-host image):
+    /// COMMS_DOMAIN (required), COMMS_SCHEME, COMMS_LISTEN, COMMS_DATA_DIR, COMMS_REGISTRATION,
+    /// COMMS_USERS="alice:password,bob:" and COMMS_AGENTS="assistant:alice" (agent:operator[:behavior]).
+    pub fn from_env() -> anyhow_lite::Result<Self> {
+        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+        let domain = var("COMMS_DOMAIN").ok_or("COMMS_DOMAIN is required")?.to_lowercase();
+        let list = |k: &str| -> Vec<String> {
+            var(k).map(|v| v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()).unwrap_or_default()
+        };
+        let users = list("COMMS_USERS")
+            .into_iter()
+            .map(|u| match u.split_once(':') {
+                Some((l, p)) => UserConfig { local: l.to_lowercase(), password: p.into() },
+                None => UserConfig { local: u.to_lowercase(), password: String::new() },
+            })
+            .collect();
+        let agents = list("COMMS_AGENTS")
+            .into_iter()
+            .map(|a| {
+                let mut p = a.splitn(3, ':');
+                let local = p.next().unwrap_or_default().to_lowercase();
+                let operator = p.next().filter(|s| !s.is_empty()).map(|o| if o.contains('@') { o.to_string() } else { format!("{o}@{domain}") });
+                AgentConfig { local, operator, behavior: p.next().map(String::from).unwrap_or_else(default_behavior) }
+            })
+            .collect();
+        Ok(Self {
+            listen: var("COMMS_LISTEN").unwrap_or_else(default_listen),
+            data_dir: var("COMMS_DATA_DIR").map(PathBuf::from).unwrap_or_else(default_data),
+            scheme: var("COMMS_SCHEME").unwrap_or_else(default_scheme),
+            registration: var("COMMS_REGISTRATION").unwrap_or_else(default_registration),
+            domain,
+            users,
+            agents,
+        })
+    }
+}
 
 impl Node {
     pub fn new(cfg: Config) -> anyhow_lite::Result<Self> {
@@ -98,9 +144,15 @@ impl Node {
             profile_cache: Mutex::new(HashMap::new()),
             pins: Mutex::new(pins),
             events: Mutex::new(HashMap::new()),
-            seen_request_sigs: Mutex::new(HashMap::new()),
+            accounts: Accounts::load(&cfg.data_dir),
             cfg,
         };
+        for u in node.cfg.users.clone() {
+            addr::validate(&node.address(&u.local))?;
+            if node.accounts.create(&u.local, &u.password)? {
+                tracing::info!(user = %u.local, "created account from config");
+            }
+        }
         for a in node.cfg.agents.clone() {
             let keys = AgentKeys::load_or_create(&node, &a)?;
             node.agents.insert(a.local.clone(), keys);
@@ -137,7 +189,7 @@ impl Node {
     pub fn local_kind(&self, local: &str) -> Option<Kind> {
         if self.agents.contains_key(local) {
             Some(Kind::Agent)
-        } else if self.cfg.humans.iter().any(|h| h.local == local) {
+        } else if self.accounts.exists(local) {
             Some(Kind::Human)
         } else {
             None

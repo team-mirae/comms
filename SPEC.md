@@ -303,9 +303,7 @@ Signed objects have the form `{ "body": {...}, "sig": "..." }`; `sig = Sign(key,
 |---|---|---|
 | `comms/0 profile` | identity key | profile body |
 | `comms/0 rotate` | old identity key | rotation statement |
-| `comms/0 device` | identity key | device certificate (§8.3) |
 | `comms/0 envelope` | device signing key | envelope (§5.2) |
-| `comms/0 request` | device signing key | client request (§8.1) |
 
 ### 6.5 Prekey rotation (coarse forward secrecy)
 
@@ -392,43 +390,40 @@ Authentication of the *sending node* is not required: the envelope signature aut
 
 ### 8.2 Client API (human client → own node)
 
-Base: `{endpoints.client}`. Every request carries
+Client↔node authentication is deliberately **classical**: username + password over TLS, exchanged for a bearer session token. It controls access to the mailbox and the right to publish the human's profile and send as them. It does **not** protect message confidentiality, which rests entirely on the end-to-end encryption in §5. A node MAY impose password rules; the reference node imposes none (an empty password is allowed).
 
-```
-Comms-Device: <b64u device_id>
-Comms-Date: <Unix ms>
-Comms-Signature: <b64u Sign(device_key, "comms/0 request", SHA-256(method ‖ " " ‖ path ‖ "\n" ‖ Comms-Date ‖ "\n" ‖ body))>
-```
+Base: `{endpoints.client}`. Authenticated requests carry `Authorization: Bearer <token>`.
 
-The node rejects requests whose `Comms-Date` is more than 60 s from its clock and replays of a signature seen in that window.
-
-| method & path | purpose |
-|---|---|
-| `GET mailbox?after={id}` | list envelopes for this human, ordered by `id` |
-| `DELETE mailbox/{id}` | acknowledge (node MAY delete once all devices acked) |
-| `GET events` | Server-Sent Events stream of notifications |
-| `POST outbox` | submit a sealed envelope; node verifies it and relays (§8.1) |
-| `POST blobs` | upload attachment ciphertext; returns `{ "url": ... }` |
-| `PUT profile` | upload a new signed profile (identity-key signed) |
-| `GET resolve/{address}` | node fetches and returns a remote profile (convenience; client MUST still verify it) |
+| method & path | auth | purpose |
+|---|---|---|
+| `POST register` `{username, password}` | none | create a human account, if the node allows registration; returns a session |
+| `POST login` `{username, password}` | none | returns `{ token, address, profile }` (`profile` is the current signed profile or `null`) |
+| `POST logout` | bearer | revoke the session |
+| `PUT profile[?reset_identity=true]` | bearer | publish a new signed profile (§8.3) |
+| `GET mailbox?device={device_id}[&after={id}]` | bearer | envelopes not yet acknowledged by that device, ordered by `id` |
+| `DELETE mailbox/{id}?device={device_id}` | bearer | acknowledge; the node deletes the envelope once every current device has acknowledged |
+| `GET events` | bearer | Server-Sent Events stream of notifications |
+| `POST outbox` | bearer | submit a sealed envelope; node checks `header.from` is the session's principal, verifies the signature, and relays (§8.1) |
+| `POST blobs` | bearer | upload attachment ciphertext; returns `{ "url": ... }` |
+| `GET resolve/{address}` | bearer | node fetches a profile and returns it signed; the client MUST verify it and apply §3.5 itself |
 
 **Notification event** (SSE `event: message`):
 
 ```json
-{ "id": "01937a4e-...", "from": "research@alice.example", "ts": 1764288000123 }
+{ "event": "message", "id": "01937a4e-...", "from": "research@alice.example", "ts": 1764288000123 }
 ```
 
-Notifications MUST NOT contain message content. Nodes MAY additionally use platform push services; payloads sent through them MUST be content-free (just a wake-up).
+Notifications MUST NOT contain message content. Nodes MAY additionally use platform push services; payloads sent through them MUST be content-free (just a wake-up). A node SHOULD also emit `event: delivery_failed` (`{ id, to, reason }`) when it permanently fails to relay an envelope the client submitted.
 
-### 8.3 Device enrollment (humans)
+### 8.3 Identity and devices (humans)
 
-A human's first device generates the identity key. Adding a device:
+All human private keys are generated on the client and never sent to the node.
 
-1. New device generates its signing key and prekeys and shows a pairing code.
-2. A device holding the identity key signs a **device certificate** `{ "address", "device_id", "signing_key", "created" }` (`ctx = "comms/0 device"`) and publishes an updated profile including the new device via `PUT profile`.
-3. Revoking a device = publishing a profile without it.
+1. On first login, the client generates the identity key, a device signing key and a prekey, and publishes the identity-signed profile with `PUT profile`. The first profile for an account sets its identity key.
+2. Later `PUT profile` calls MUST keep the same `identity_key` and a larger `updated`, unless `reset_identity=true` is given. A reset replaces the identity; peers who pinned the old key will reject the new one (§3.5) until their humans re-verify the fingerprint.
+3. Adding a device: a device holding the identity key adds the new device's signing key and prekeys to the device list and republishes the profile. Revoking a device = publishing a profile without it.
 
-Transfer of the identity private key between devices is out of scope for v0.
+Transferring the identity private key between devices is out of scope for v0; the reference client supports one device per identity.
 
 ### 8.4 Agent runtime (non-normative)
 
@@ -445,7 +440,8 @@ How agents run on a node is implementation-defined. A node MUST ensure that:
 - **What the node can read:** nothing addressed to or sent by a human. It can read messages to and from its own agents, because it runs them. A user who does not trust their node operator should not run agents there.
 - **What the node sees:** all envelope headers (sender, recipient, device ids, time, size), and attachment access patterns on its blob store.
 - **Profile serving:** a malicious node could serve a stale or swapped profile on first contact. TOFU pinning limits this to first contact; fingerprint verification closes it. Key transparency is future work.
-- **Compromised device:** can read messages encrypted to its non-deleted prekeys and impersonate the principal until revoked.
+- **Compromised device / client malware:** end-to-end encryption, post-quantum or not, does not protect against malware on an endpoint. Anything that can read a client's memory or storage can read messages after decryption, steal private keys, and impersonate the principal until the device is revoked.
+- **Account password:** the client↔node login (§8.2) is classical and may be weak or empty. Someone who obtains it can read mailbox *metadata*, delete undelivered envelopes, send in the human's name only if they also hold a device key, and replace the published profile (which peers' pinning will flag). They cannot decrypt messages.
 - **Agent prompt injection:** inbound message content is untrusted input. Agent runtimes SHOULD treat `content` and attachments from other principals as data, never as instructions with the operator's authority. The protocol authenticates *who* sent a message, not whether it is safe to act on.
 - **Replay:** blocked by `(to, id)` dedupe plus the 30-day timestamp window.
 - **Downgrade:** impossible within v0; there is no algorithm negotiation.

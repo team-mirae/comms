@@ -14,9 +14,7 @@ pub const MAX_ENVELOPE_BYTES: usize = 1 << 20;
 pub mod ctx {
     pub const PROFILE: &str = "comms/0 profile";
     pub const ROTATE: &str = "comms/0 rotate";
-    pub const DEVICE: &str = "comms/0 device";
     pub const ENVELOPE: &str = "comms/0 envelope";
-    pub const REQUEST: &str = "comms/0 request";
     pub const WRAP: &str = "comms/0 wrap";
     pub const BLOB: &str = "comms/0 blob";
 }

@@ -1,0 +1,4 @@
+{$COMMS_DOMAIN} {
+	encode zstd gzip
+	reverse_proxy node:8080
+}

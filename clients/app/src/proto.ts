@@ -12,9 +12,7 @@ import { randomBytes } from '@noble/hashes/utils.js';
 export const CTX = {
   PROFILE: 'comms/0 profile',
   ROTATE: 'comms/0 rotate',
-  DEVICE: 'comms/0 device',
   ENVELOPE: 'comms/0 envelope',
-  REQUEST: 'comms/0 request',
   WRAP: 'comms/0 wrap',
   BLOB: 'comms/0 blob',
 } as const;

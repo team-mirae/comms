@@ -1,0 +1,18 @@
+name: ci
+on:
+  push: { branches: [main] }
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v5
+        with: { node-version: 26 }
+      - run: cargo test --workspace
+      - run: cargo run -q -p comms-proto --example interop -- gen vectors/interop.json
+      - run: npm ci && npx tsc && npm test
+        working-directory: clients/app
+      - run: cargo run -q -p comms-proto --example interop -- check vectors/from-ts.json

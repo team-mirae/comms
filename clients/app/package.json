@@ -1,11 +1,12 @@
 {
-  "name": "@comms/cli",
+  "name": "@comms/app",
   "version": "1.0.0",
-  "description": "comms proof-of-concept human client",
+  "description": "comms proof-of-concept human clients: CLI and local web app",
   "scripts": {
     "test": "node --test test/",
     "typecheck": "tsc",
-    "start": "node src/cli.ts"
+    "start": "node src/app.ts",
+    "cli": "node src/cli.ts"
   },
   "type": "module",
   "dependencies": {

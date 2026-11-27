@@ -1,0 +1,32 @@
+# comms node for self-hosters: the node plus Caddy for automatic HTTPS.
+#   cp .env.example .env && $EDITOR .env && docker compose up -d
+# Needs: a DNS A/AAAA record for COMMS_DOMAIN pointing at this host, ports 80 and 443 open.
+name: comms
+
+services:
+  node:
+    image: ${COMMS_IMAGE:-ghcr.io/team-mirae/comms-node:latest}
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      COMMS_SCHEME: https
+      COMMS_LISTEN: 0.0.0.0:8080
+      COMMS_DATA_DIR: /data
+    volumes: [node-data:/data]
+    expose: ["8080"]
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    env_file: .env
+    ports: ["80:80", "443:443", "443:443/udp"]
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on: [node]
+
+volumes:
+  node-data: {}
+  caddy-data: {}
+  caddy-config: {}
