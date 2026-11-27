@@ -1,10 +1,11 @@
 # Build from the repo root: docker build -f crates/comms-node/Dockerfile -t comms-node .
 FROM rust:1-slim-trixie AS build
+ARG TARGETPLATFORM
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates crates
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
-    --mount=type=cache,target=/src/target,sharing=locked \
+    --mount=type=cache,id=comms-target-${TARGETPLATFORM},target=/src/target,sharing=locked \
     cargo build --release -p comms-node && cp target/release/comms-node /comms-node
 
 FROM debian:trixie-slim
