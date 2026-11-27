@@ -69,7 +69,7 @@ fn default_behavior() -> String {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum ClientEvent {
-    Message { id: String, from: String, ts: i64 },
+    Message { id: String, from: String, ts: i64, notify: bool },
     DeliveryFailed { id: String, to: String, reason: String },
 }
 
@@ -186,11 +186,14 @@ impl Node {
     }
 
     /// Is `local` a principal homed here, and of which kind?
+    /// Is `local` a principal homed here, and of which kind? Node-run agents are agents; an
+    /// account's kind comes from the profile its client published (human until one exists).
     pub fn local_kind(&self, local: &str) -> Option<Kind> {
         if self.agents.contains_key(local) {
             Some(Kind::Agent)
         } else if self.accounts.exists(local) {
-            Some(Kind::Human)
+            let kind = self.local_profile(local).and_then(|s| s.parse::<ProfileBody>().ok()).map(|p| p.kind);
+            Some(kind.unwrap_or(Kind::Human))
         } else {
             None
         }

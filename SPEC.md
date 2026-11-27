@@ -390,6 +390,8 @@ Authentication of the *sending node* is not required: the envelope signature aut
 
 ### 8.2 Client API (human client → own node)
 
+An account on a node is held by a client: its private keys live in the client, not the node. Usually that is a human, but an account MAY be an **agent operated from a client** (a "service account", e.g. an AI acting through its operator's console). The kind is fixed by the account's first profile; agent profiles MUST name an `operator`. Agents run by the node itself (§8.4) are not accounts.
+
 Client↔node authentication is deliberately **classical**: username + password over TLS, exchanged for a bearer session token. It controls access to the mailbox and the right to publish the human's profile and send as them. It does **not** protect message confidentiality, which rests entirely on the end-to-end encryption in §5. A node MAY impose password rules; the reference node imposes none (an empty password is allowed).
 
 Base: `{endpoints.client}`. Authenticated requests carry `Authorization: Bearer <token>`.
@@ -410,10 +412,10 @@ Base: `{endpoints.client}`. Authenticated requests carry `Authorization: Bearer 
 **Notification event** (SSE `event: message`):
 
 ```json
-{ "event": "message", "id": "01937a4e-...", "from": "research@alice.example", "ts": 1764288000123 }
+{ "event": "message", "id": "01937a4e-...", "from": "research@alice.example", "ts": 1764288000123, "notify": true }
 ```
 
-Notifications MUST NOT contain message content. Nodes MAY additionally use platform push services; payloads sent through them MUST be content-free (just a wake-up). A node SHOULD also emit `event: delivery_failed` (`{ id, to, reason }`) when it permanently fails to relay an envelope the client submitted.
+`notify` is true when the recipient is a human (§4.1). Clients holding agent accounts receive the same events with `notify: false` and MUST NOT alert a human for them. Notifications MUST NOT contain message content. Nodes MAY additionally use platform push services; payloads sent through them MUST be content-free (just a wake-up). A node SHOULD also emit `event: delivery_failed` (`{ id, to, reason }`) when it permanently fails to relay an envelope the client submitted.
 
 ### 8.3 Identity and devices (humans)
 

@@ -139,17 +139,15 @@ pub async fn accept(n: &Arc<Node>, env: Envelope, size: usize) -> R<StatusCode> 
     let kind = n.local_kind(&local).expect("checked above");
     let mtype = types::MessageType::of(sender.kind, kind);
     tracing::info!(id = %h.id, from = %h.from, to = %h.to, ?mtype, "accepted envelope");
-    match kind {
-        Kind::Human => {
-            write_json(&n.path(format!("mailbox/{local}/{}.json", h.id)), &json!({ "envelope": env, "acked": [] }))
-                .map_err(ApiError::internal)?;
-            if mtype.notifies() {
-                n.notify(&local, ClientEvent::Message { id: h.id.clone(), from: h.from.clone(), ts: h.ts });
-            }
-        }
-        Kind::Agent => {
-            tokio::spawn(crate::agent::handle(n.clone(), local, env, sender));
-        }
+    if n.agents.contains_key(&local) {
+        // Agent run by this node: its runtime opens the envelope.
+        tokio::spawn(crate::agent::handle(n.clone(), local, env, sender));
+    } else {
+        // Account whose keys live in a client (a human, or an agent operated from a client).
+        write_json(&n.path(format!("mailbox/{local}/{}.json", h.id)), &json!({ "envelope": env, "acked": [] }))
+            .map_err(ApiError::internal)?;
+        // Clients may watch agent accounts too; `notify` says whether a human should be alerted.
+        n.notify(&local, ClientEvent::Message { id: h.id.clone(), from: h.from.clone(), ts: h.ts, notify: mtype.notifies() });
     }
     Ok(StatusCode::ACCEPTED)
 }
@@ -237,8 +235,11 @@ async fn put_profile(State(n): St, headers: HeaderMap, Query(q): Query<ProfileQu
     let local = auth(&n, &headers)?;
     let signed: Signed = serde_json::from_slice(&body).map_err(|e| ApiError::bad_request("bad_profile", e))?;
     let new = types::verify_profile(&signed, &n.address(&local)).map_err(|e| ApiError::bad_request("bad_profile", e))?;
-    if new.kind != Kind::Human || new.devices.is_empty() {
-        return Err(ApiError::bad_request("bad_profile", "must be a human profile with at least one device"));
+    if new.devices.is_empty() {
+        return Err(ApiError::bad_request("bad_profile", "profile must list at least one device"));
+    }
+    if new.kind == Kind::Agent && new.operator.is_none() {
+        return Err(ApiError::bad_request("bad_profile", "agent profiles must name an operator"));
     }
     if let Some(old) = n.local_profile(&local) {
         let old: ProfileBody = old.parse().map_err(ApiError::internal)?;
@@ -247,6 +248,8 @@ async fn put_profile(State(n): St, headers: HeaderMap, Query(q): Query<ProfileQu
                 return Err(ApiError::new(StatusCode::CONFLICT, "identity_exists", "account already has an identity key; its private key lives on your other device"));
             }
             tracing::warn!(user = %local, "identity key replaced at the user's request");
+        } else if new.kind != old.kind {
+            return Err(ApiError::bad_request("bad_profile", "an account cannot change kind"));
         } else if new.updated <= old.updated {
             return Err(ApiError::bad_request("stale_profile", "profile is not newer than the current one"));
         }
