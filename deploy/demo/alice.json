@@ -1,0 +1,8 @@
+{
+  "domain": "alice.test",
+  "listen": "0.0.0.0:80",
+  "data_dir": "/data",
+  "scheme": "http",
+  "humans": [{ "local": "alice", "enroll_token": "demo-alice-token" }],
+  "agents": [{ "local": "assistant", "operator": "alice@alice.test", "behavior": "relay" }]
+}

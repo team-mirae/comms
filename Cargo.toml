@@ -1,0 +1,8 @@
+[workspace]
+resolver = "3"
+members = ["crates/comms-proto", "crates/comms-node"]
+
+[workspace.package]
+edition = "2024"
+license = "CC0-1.0"
+repository = "https://github.com/team-mirae/comms"

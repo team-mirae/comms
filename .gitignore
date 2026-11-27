@@ -6,3 +6,4 @@ dist/
 .env.*
 *.key
 data/
+vectors/from-ts.json

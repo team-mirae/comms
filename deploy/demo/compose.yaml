@@ -1,0 +1,43 @@
+# Two single-user nodes on a private network. Plain HTTP for local development only
+# (SPEC §3.3 requires HTTPS). Run ./run.sh for the scripted end-to-end demo.
+name: comms-demo
+
+x-node: &node
+  build: { context: ../.., dockerfile: crates/comms-node/Dockerfile }
+  image: comms-node:dev
+  healthcheck:
+    test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/80"]
+    interval: 1s
+    retries: 30
+
+x-client: &client
+  build: { context: ../../clients/cli }
+  image: comms-cli:dev
+  profiles: [client]
+
+services:
+  alice-node:
+    <<: *node
+    volumes: [alice-data:/data, ./alice.json:/etc/comms/node.json:ro]
+    networks: { net: { aliases: [alice.test] } }
+  bob-node:
+    <<: *node
+    volumes: [bob-data:/data, ./bob.json:/etc/comms/node.json:ro]
+    networks: { net: { aliases: [bob.test] } }
+  alice:
+    <<: *client
+    volumes: [alice-client:/home/node/.comms]
+    networks: [net]
+  bob:
+    <<: *client
+    volumes: [bob-client:/home/node/.comms]
+    networks: [net]
+
+networks:
+  net: {}
+
+volumes:
+  alice-data: {}
+  bob-data: {}
+  alice-client: {}
+  bob-client: {}

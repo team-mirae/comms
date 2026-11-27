@@ -1,0 +1,8 @@
+{
+  "domain": "bob.test",
+  "listen": "0.0.0.0:80",
+  "data_dir": "/data",
+  "scheme": "http",
+  "humans": [{ "local": "bob", "enroll_token": "demo-bob-token" }],
+  "agents": [{ "local": "assistant", "operator": "bob@bob.test", "behavior": "relay" }]
+}
